@@ -59,7 +59,7 @@ re-serialized (pretty-printed).
 Before the first write to a vault, its original `data.json` is copied to:
 
 ```
-~/.local/state/omarchy/hearth-wallpaper-sync/backups/<vault-path>.data.json
+~/.local/state/omarchy/hearth-wallpaper-sync/backups/<vault-path>-<hash>.data.json
 ```
 
 The backup is written once and never overwritten. Restore it if you want to

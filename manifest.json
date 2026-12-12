@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.pereira-a.obsidian-hearth-wallpaper-sync",
   "name": "Obsidian's Hearth Wallpaper Sync",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "pereira-a",
   "license": "MIT",
   "description": "Keeps the Obsidian Hearth plugin background in sync with the current Omarchy wallpaper.",
