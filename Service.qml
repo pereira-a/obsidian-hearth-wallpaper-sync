@@ -3,13 +3,8 @@ import Quickshell
 import Quickshell.Io
 import qs.Commons
 
-// hearth-wallpaper-sync — keep the Obsidian Hearth plugin's background in sync
-// with the current Omarchy wallpaper.
-//
-// A headless `service` plugin. It watches Omarchy's background symlink, resolves
-// the wallpaper to its canonical path, classifies it as image or video, and
-// points every Obsidian vault's Hearth plugin at it with a file:// URL. Nothing
-// is copied into the vault and no symlink is created.
+// hearth-wallpaper-sync — keep the Obsidian Hearth background in sync with the
+// current Omarchy wallpaper. Nothing is copied into the vault.
 Item {
   id: root
 
@@ -39,6 +34,9 @@ Item {
   readonly property string stateDir: xdgStateHome + "/omarchy/hearth-wallpaper-sync"
   readonly property string backupsDir: stateDir + "/backups"
 
+  // 1 MiB guard; Hearth's data.json is a few KiB in practice.
+  readonly property int maxFileBytes: 1048576
+
   // Sync state, surfaced by status() over IPC.
   property bool busy: false
   property bool pending: false
@@ -53,6 +51,18 @@ Item {
   property var lastVaults: []
   property var lastSyncedVaults: []
   property var backedUp: ({})
+
+  // Asynchronous sync pipeline state.
+  property var vaultQueue: []
+  property int vaultIndex: 0
+  property string vaultKind: ""
+  property string vaultUrl: ""
+  property string currentVault: ""
+  property string pendingRaw: ""
+  property var pendingUpdated: null
+  property var pendingSynced: []
+  property string phase: ""
+  property int attempts: 0
 
   // Process stdout, captured on stream finish and read on process exit (the
   // tailscale service's pattern, which is robust to the two signal orderings).
@@ -146,64 +156,147 @@ Item {
     return backupsDir + "/" + backupName(vault) + ".data.json"
   }
 
-  function syncVaults(kind) {
-    var url = fileUrl(wallpaper)
-    obsidianFile.reload()
-    var rawConfig = obsidianFile.text()
-    if (!rawConfig.trim()) {
-      console.warn("hearth-wallpaper-sync: no Obsidian config at " + obsidianConfig + "; nothing to sync")
-      return
-    }
-    var obsidian
+  function sizeOk(view) {
+    var bytes = 0
     try {
-      obsidian = JSON.parse(rawConfig)
-    } catch (error) {
-      console.warn("hearth-wallpaper-sync: cannot parse " + obsidianConfig + ": "
-        + (error && error.message ? error.message : error))
-      return
+      const buf = view.data()
+      if (buf) bytes = buf.byteLength || 0
+    } catch (e) {
+      bytes = 0
     }
-    var vaults = vaultPaths(obsidian)
-    if (vaults.length === 0) {
-      console.warn("hearth-wallpaper-sync: no Obsidian vaults found")
-      return
-    }
-    lastVaults = vaults
-    var synced = []
-    for (let i = 0; i < vaults.length; i++) {
-      if (syncVault(vaults[i], kind, url)) synced.push(vaults[i])
-    }
-    lastSyncedVaults = synced
+    if (!bytes) bytes = view.text().length
+    return bytes <= maxFileBytes
   }
 
-  function syncVault(vault, kind, url) {
-    var dataPath = vault + "/.obsidian/plugins/hearth/data.json"
-    dataFile.path = dataPath
-    // Reload before reading: FileView.text() otherwise returns the content
-    // cached from the previous read, which would clobber a dashboard Hearth
-    // wrote in the meantime.
-    dataFile.reload()
-    var raw = dataFile.text()
-    if (!raw.trim()) return false  // missing or empty → skip quietly
+  // reload() only drops the cache; the first text() starts the async read.
+  function startRead(view) {
+    view.reload()
+    view.text()
+  }
 
+  // ------------------------------------------------------------ sync flow
+
+  function beginSync(kind) {
+    vaultKind = kind
+    vaultUrl = fileUrl(wallpaper)
+    pendingSynced = []
+    startRead(obsidianFile)
+  }
+
+  function finishSync() {
+    lastSyncedVaults = pendingSynced
+    dequeue()
+  }
+
+  function nextVault() {
+    if (vaultIndex >= vaultQueue.length) {
+      finishSync()
+      return
+    }
+    currentVault = vaultQueue[vaultIndex]
+    vaultIndex++
+    phase = "read"
+    attempts = 0
+    dataFile.path = currentVault + "/.obsidian/plugins/hearth/data.json"
+    startRead(dataFile)
+  }
+
+  function onDataReadLoaded() {
+    if (!sizeOk(dataFile)) {
+      console.warn("hearth-wallpaper-sync: " + dataFile.path + " is too large; skipped")
+      nextVault()
+      return
+    }
+    var raw = dataFile.text()
+    if (!raw.trim()) {
+      nextVault()  // missing or empty → skip quietly
+      return
+    }
     var obj
     try {
       obj = JSON.parse(raw)
     } catch (error) {
-      console.warn("hearth-wallpaper-sync: cannot parse " + dataPath + ": "
+      console.warn("hearth-wallpaper-sync: cannot parse " + dataFile.path + ": "
         + (error && error.message ? error.message : error))
-      return false
+      nextVault()
+      return
     }
     if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
-      console.warn("hearth-wallpaper-sync: unexpected shape in " + dataPath)
-      return false
+      console.warn("hearth-wallpaper-sync: unexpected shape in " + dataFile.path)
+      nextVault()
+      return
     }
+    var updated = updateData(obj, vaultKind, vaultUrl)
+    if (!updated) {
+      nextVault()  // already in sync
+      return
+    }
+    pendingRaw = raw
+    pendingUpdated = updated
+    ensureBackup()
+  }
 
-    if (!updateData(obj, kind, url)) return false  // already in sync
+  function onDataRecheckLoaded() {
+    if (!sizeOk(dataFile)) {
+      console.warn("hearth-wallpaper-sync: " + dataFile.path + " is too large; skipped")
+      nextVault()
+      return
+    }
+    var now = dataFile.text()
+    if (now === pendingRaw) {
+      phase = "commit"
+      dataFile.setText(JSON.stringify(pendingUpdated, null, 2) + "\n")
+      return
+    }
+    if (attempts >= 3) {
+      console.warn("hearth-wallpaper-sync: " + dataFile.path + " kept changing; skipped")
+      nextVault()
+      return
+    }
+    attempts++
+    var obj
+    try {
+      obj = JSON.parse(now)
+    } catch (error) {
+      console.warn("hearth-wallpaper-sync: cannot re-parse " + dataFile.path + ": "
+        + (error && error.message ? error.message : error))
+      nextVault()
+      return
+    }
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+      console.warn("hearth-wallpaper-sync: unexpected shape in " + dataFile.path)
+      nextVault()
+      return
+    }
+    var updated = updateData(obj, vaultKind, vaultUrl)
+    if (!updated) {
+      nextVault()  // Hearth already wrote our target; nothing more to do
+      return
+    }
+    pendingRaw = now
+    pendingUpdated = updated
+    startRead(dataFile)
+  }
 
-    ensureBackup(vault, raw)
-    dataFile.setText(JSON.stringify(obj, null, 2) + "\n")
-    console.log("hearth-wallpaper-sync: synced " + vault + " -> " + url + " (" + kind + ")")
-    return true
+  function ensureBackup() {
+    var path = backupPathFor(currentVault)
+    if (backedUp[path]) {
+      continueAfterBackup()
+      return
+    }
+    if (!mkdirDone) {
+      lastError = "backup folder not ready"
+      console.warn("hearth-wallpaper-sync: " + lastError + "; skipped " + currentVault)
+      nextVault()
+      return
+    }
+    backupFile.path = path
+    startRead(backupFile)
+  }
+
+  function continueAfterBackup() {
+    phase = "recheck"
+    startRead(dataFile)
   }
 
   // Mutate the parsed object in place; return it only when something changed.
@@ -223,21 +316,6 @@ Item {
       }
     }
     return changed ? obj : null
-  }
-
-  function ensureBackup(vault, originalRaw) {
-    if (!mkdirDone) return
-    var path = backupPathFor(vault)
-    if (backedUp[path]) return
-    backupFile.path = path
-    backupFile.reload()
-    if (backupFile.text().trim()) {
-      backedUp[path] = true
-      return
-    }
-    backupFile.setText(originalRaw)
-    backedUp[path] = true
-    console.log("hearth-wallpaper-sync: backed up " + vault + " -> " + path)
   }
 
   // ------------------------------------------------------------- processes
@@ -299,16 +377,20 @@ Item {
 
       root.lastKind = kind
       root.lastError = ""
-      root.syncVaults(kind)
-      root.dequeue()
+      root.beginSync(kind)
     }
   }
 
   Process {
     id: mkdirProc
     command: ["mkdir", "-p", root.backupsDir]
-    onExited: function() {
-      root.mkdirDone = true
+    onExited: function(exitCode) {
+      if (exitCode === 0) {
+        root.mkdirDone = true
+      } else {
+        root.lastError = "cannot create the backup folder " + root.backupsDir
+        console.warn("hearth-wallpaper-sync: " + root.lastError)
+      }
       root.resync()
     }
   }
@@ -319,24 +401,98 @@ Item {
     id: obsidianFile
     path: root.obsidianConfig
     preload: false
-    blockAllReads: true
     printErrors: false
+    onLoaded: {
+      if (!root.sizeOk(obsidianFile)) {
+        console.warn("hearth-wallpaper-sync: " + root.obsidianConfig + " is too large; skipped")
+        root.finishSync()
+        return
+      }
+      var rawConfig = obsidianFile.text()
+      if (!rawConfig.trim()) {
+        console.warn("hearth-wallpaper-sync: no Obsidian config at " + root.obsidianConfig + "; nothing to sync")
+        root.finishSync()
+        return
+      }
+      var obsidian
+      try {
+        obsidian = JSON.parse(rawConfig)
+      } catch (error) {
+        console.warn("hearth-wallpaper-sync: cannot parse " + root.obsidianConfig + ": "
+          + (error && error.message ? error.message : error))
+        root.finishSync()
+        return
+      }
+      var vaults = root.vaultPaths(obsidian)
+      if (vaults.length === 0) {
+        console.warn("hearth-wallpaper-sync: no Obsidian vaults found")
+        root.finishSync()
+        return
+      }
+      root.lastVaults = vaults
+      root.vaultQueue = vaults
+      root.vaultIndex = 0
+      root.nextVault()
+    }
+    onLoadFailed: function(error) {
+      console.warn("hearth-wallpaper-sync: cannot read " + root.obsidianConfig)
+      root.finishSync()
+    }
   }
 
   FileView {
     id: dataFile
     preload: false
-    blockAllReads: true
     atomicWrites: true
     printErrors: false
+    onLoaded: Qt.callLater(function() {
+      if (root.phase === "read") root.onDataReadLoaded()
+      else if (root.phase === "recheck") root.onDataRecheckLoaded()
+    })
+    onLoadFailed: function(error) {
+      if (root.phase === "recheck") {
+        console.warn("hearth-wallpaper-sync: " + dataFile.path + " changed or was removed before write; skipped")
+      }
+      Qt.callLater(function() { root.nextVault() })
+    }
+    onSaved: Qt.callLater(function() {
+      console.log("hearth-wallpaper-sync: synced " + root.currentVault + " -> " + root.vaultUrl + " (" + root.vaultKind + ")")
+      if (root.pendingSynced.indexOf(root.currentVault) === -1) root.pendingSynced.push(root.currentVault)
+      root.nextVault()
+    })
+    onSaveFailed: function(error) {
+      console.warn("hearth-wallpaper-sync: cannot write " + dataFile.path + ": " + error)
+      Qt.callLater(function() { root.nextVault() })
+    }
   }
 
   FileView {
     id: backupFile
     preload: false
-    blockAllReads: true
     atomicWrites: true
     printErrors: false
+    onLoaded: Qt.callLater(function() {
+      if (backupFile.text().trim()) {
+        root.backedUp[backupFile.path] = true
+        root.continueAfterBackup()
+      } else {
+        backupFile.setText(root.pendingRaw)
+      }
+    })
+    onLoadFailed: function(error) {
+      // Missing backup is expected on first write; a real error surfaces on save.
+      Qt.callLater(function() { backupFile.setText(root.pendingRaw) })
+    }
+    onSaved: {
+      root.backedUp[backupFile.path] = true
+      console.log("hearth-wallpaper-sync: backed up " + root.currentVault + " -> " + backupFile.path)
+      root.continueAfterBackup()
+    }
+    onSaveFailed: function(error) {
+      root.lastError = "backup failed for " + root.currentVault
+      console.warn("hearth-wallpaper-sync: " + root.lastError)
+      root.nextVault()
+    }
   }
 
   // Watch the directory that holds the background symlink: `ln -nsf` unlinks
