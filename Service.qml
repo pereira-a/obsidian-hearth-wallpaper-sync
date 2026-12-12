@@ -68,6 +68,9 @@ Item {
   // tailscale service's pattern, which is robust to the two signal orderings).
   property string _resolveOutput: ""
   property string _mimeOutput: ""
+  property string _statOutput: ""
+  property string statStage: ""
+  property var statView: null
 
   function nowIso() {
     return new Date().toISOString()
@@ -170,22 +173,41 @@ Item {
     return backupsDir + "/" + backupName(vault) + ".data.json"
   }
 
-  function sizeOk(view) {
-    var bytes = 0
-    try {
-      const buf = view.data()
-      if (buf) bytes = buf.byteLength || 0
-    } catch (e) {
-      bytes = 0
-    }
-    if (!bytes) bytes = view.text().length
-    return bytes <= maxFileBytes
-  }
-
   // reload() only drops the cache; the first text() starts the async read.
   function startRead(view) {
     view.reload()
     view.text()
+  }
+
+  // FileView.text()/data() load a whole file, so gate each read on a `stat`
+  // metadata check first: only regular files at or under maxFileBytes are read
+  // into the shell. `stage` names the read so the result handler can route.
+  function gateRead(view, stage) {
+    statStage = stage
+    statView = view
+    statProc.command = ["stat", "-Lc", "%s %f", view.path]
+    statProc.running = true
+  }
+
+  function handleStatMissing(view, path) {
+    if (statStage === "backup-check") {
+      view.setText(root.pendingRaw)  // a missing backup is expected on first write
+      return
+    }
+    if (statStage === "data-read") {
+      root.nextVault()  // vault without Hearth → skip quietly
+      return
+    }
+    console.warn("hearth-wallpaper-sync: cannot read " + path)
+    if (statStage === "obsidian") root.finishSync()
+    else root.nextVault()
+  }
+
+  function handleStatReject(path, reason) {
+    console.warn("hearth-wallpaper-sync: " + path + " " + reason + "; skipped")
+    if (statStage === "backup-check") root.lastError = "backup " + reason + ": " + path
+    if (statStage === "obsidian") root.finishSync()
+    else root.nextVault()
   }
 
   // ------------------------------------------------------------ sync flow
@@ -194,7 +216,7 @@ Item {
     vaultKind = kind
     vaultUrl = fileUrl(wallpaper)
     pendingSynced = []
-    startRead(obsidianFile)
+    gateRead(obsidianFile, "obsidian")
   }
 
   function finishSync() {
@@ -212,15 +234,10 @@ Item {
     phase = "read"
     attempts = 0
     dataFile.path = currentVault + "/.obsidian/plugins/hearth/data.json"
-    startRead(dataFile)
+    gateRead(dataFile, "data-read")
   }
 
   function onDataReadLoaded() {
-    if (!sizeOk(dataFile)) {
-      console.warn("hearth-wallpaper-sync: " + dataFile.path + " is too large; skipped")
-      nextVault()
-      return
-    }
     var raw = dataFile.text()
     if (!raw.trim()) {
       nextVault()  // missing or empty → skip quietly
@@ -251,11 +268,6 @@ Item {
   }
 
   function onDataRecheckLoaded() {
-    if (!sizeOk(dataFile)) {
-      console.warn("hearth-wallpaper-sync: " + dataFile.path + " is too large; skipped")
-      nextVault()
-      return
-    }
     var now = dataFile.text()
     if (now === pendingRaw) {
       phase = "commit"
@@ -289,7 +301,7 @@ Item {
     }
     pendingRaw = now
     pendingUpdated = updated
-    startRead(dataFile)
+    gateRead(dataFile, "data-recheck")
   }
 
   function ensureBackup() {
@@ -305,12 +317,12 @@ Item {
       return
     }
     backupFile.path = path
-    startRead(backupFile)
+    gateRead(backupFile, "backup-check")
   }
 
   function continueAfterBackup() {
     phase = "recheck"
-    startRead(dataFile)
+    gateRead(dataFile, "data-recheck")
   }
 
   // Mutate the parsed object in place; return it only when something changed.
@@ -409,6 +421,41 @@ Item {
     }
   }
 
+  // Metadata check that gates every FileView read: `stat` reads only the
+  // inode (never the contents), so oversized or non-regular files are rejected
+  // before FileView would load them into memory.
+  Process {
+    id: statProc
+    stdout: StdioCollector {
+      id: statOut
+      waitForEnd: true
+      onStreamFinished: root._statOutput = text
+    }
+    onExited: function(exitCode) {
+      var view = root.statView
+      var path = view ? String(view.path) : ""
+      var out = String(statOut.text || root._statOutput || "").trim()
+      // %f prints the mode in hex, which unlike %F is not translated, so the
+      // check is locale-independent. S_IFMT & S_IFREG selects regular files.
+      var m = /^([0-9]+) ([0-9a-fA-F]+)$/.exec(out)
+      if (exitCode !== 0 || !m) {
+        root.handleStatMissing(view, path)
+        return
+      }
+      var size = parseInt(m[1], 10)
+      var mode = parseInt(m[2], 16)
+      if ((mode & 0xF000) !== 0x8000) {
+        root.handleStatReject(path, "is not a regular file")
+        return
+      }
+      if (size > root.maxFileBytes) {
+        root.handleStatReject(path, "is too large (" + size + " bytes)")
+        return
+      }
+      root.startRead(view)
+    }
+  }
+
   // ------------------------------------------------------------- file views
 
   FileView {
@@ -417,11 +464,6 @@ Item {
     preload: false
     printErrors: false
     onLoaded: {
-      if (!root.sizeOk(obsidianFile)) {
-        console.warn("hearth-wallpaper-sync: " + root.obsidianConfig + " is too large; skipped")
-        root.finishSync()
-        return
-      }
       var rawConfig = obsidianFile.text()
       if (!rawConfig.trim()) {
         console.warn("hearth-wallpaper-sync: no Obsidian config at " + root.obsidianConfig + "; nothing to sync")
