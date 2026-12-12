@@ -148,8 +148,22 @@ Item {
     return "file://" + encoded
   }
 
+  // A short deterministic hash of the full path keeps backup filenames unique
+  // when two vault paths collapse to the same readable name after the filter
+  // below (e.g. "my vault" vs "my_vault"). djb2 is enough: it only has to
+  // separate a handful of paths, and the readable prefix disambiguates most.
+  function hashPath(path) {
+    var s = String(path)
+    var h = 5381
+    for (let i = 0; i < s.length; i++) {
+      h = ((h * 33) + s.charCodeAt(i)) >>> 0
+    }
+    return ("00000000" + h.toString(16)).slice(-8)
+  }
+
   function backupName(vault) {
-    return String(vault).replace(/[^A-Za-z0-9._-]/g, "_").replace(/^_+/, "")
+    var base = String(vault).replace(/[^A-Za-z0-9._-]/g, "_").replace(/^_+/, "")
+    return base + "-" + hashPath(vault)
   }
 
   function backupPathFor(vault) {
@@ -472,6 +486,20 @@ Item {
     atomicWrites: true
     printErrors: false
     onLoaded: Qt.callLater(function() {
+      if (root.phase === "backup-verify") {
+        // Re-read after saved to confirm the atomic write actually landed:
+        // Quickshell fires `saved` even when the commit failed (e.g. disk full).
+        if (backupFile.text().trim()) {
+          root.backedUp[backupFile.path] = true
+          console.log("hearth-wallpaper-sync: backed up " + root.currentVault + " -> " + backupFile.path)
+          root.continueAfterBackup()
+        } else {
+          root.lastError = "backup did not land for " + root.currentVault
+          console.warn("hearth-wallpaper-sync: " + root.lastError)
+          root.nextVault()
+        }
+        return
+      }
       if (backupFile.text().trim()) {
         root.backedUp[backupFile.path] = true
         root.continueAfterBackup()
@@ -480,14 +508,20 @@ Item {
       }
     })
     onLoadFailed: function(error) {
+      if (root.phase === "backup-verify") {
+        // The verification re-read found no file: the atomic write never landed.
+        root.lastError = "backup did not land for " + root.currentVault
+        console.warn("hearth-wallpaper-sync: " + root.lastError)
+        Qt.callLater(function() { root.nextVault() })
+        return
+      }
       // Missing backup is expected on first write; a real error surfaces on save.
       Qt.callLater(function() { backupFile.setText(root.pendingRaw) })
     }
-    onSaved: {
-      root.backedUp[backupFile.path] = true
-      console.log("hearth-wallpaper-sync: backed up " + root.currentVault + " -> " + backupFile.path)
-      root.continueAfterBackup()
-    }
+    onSaved: Qt.callLater(function() {
+      root.phase = "backup-verify"
+      root.startRead(backupFile)
+    })
     onSaveFailed: function(error) {
       root.lastError = "backup failed for " + root.currentVault
       console.warn("hearth-wallpaper-sync: " + root.lastError)
