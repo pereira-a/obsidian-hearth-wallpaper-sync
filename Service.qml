@@ -69,8 +69,11 @@ Item {
   property string _resolveOutput: ""
   property string _mimeOutput: ""
   property string _statOutput: ""
+  property string _statError: ""
+  property string _readOutput: ""
+  property int _readBytes: 0
   property string statStage: ""
-  property var statView: null
+  property string readPath: ""
 
   function nowIso() {
     return new Date().toISOString()
@@ -173,41 +176,75 @@ Item {
     return backupsDir + "/" + backupName(vault) + ".data.json"
   }
 
-  // reload() only drops the cache; the first text() starts the async read.
-  function startRead(view) {
-    view.reload()
-    view.text()
-  }
+  // -------------------------------------------------------- bounded reads
 
-  // FileView.text()/data() load a whole file, so gate each read on a `stat`
-  // metadata check first: only regular files at or under maxFileBytes are read
-  // into the shell. `stage` names the read so the result handler can route.
-  function gateRead(view, stage) {
+  // A bounded read in two steps: `stat` proves the path is a regular file of a
+  // sane size, then `head -c` reads at most maxFileBytes+1 bytes. The byte
+  // limit is enforced on the read itself, so a file that grows or is swapped
+  // after `stat` still cannot pull more than the limit into the shell. `stage`
+  // names the read so the result handlers can route.
+  function gateRead(path, stage) {
     statStage = stage
-    statView = view
-    statProc.command = ["stat", "-Lc", "%s %f", view.path]
+    readPath = path
+    _statOutput = ""
+    _statError = ""
+    _readOutput = ""
+    _readBytes = 0
+    statProc.command = ["env", "LC_ALL=C", "stat", "-Lc", "%s %f", path]
     statProc.running = true
   }
 
-  function handleStatMissing(view, path) {
+  function startBoundedRead() {
+    readProc.command = ["head", "-c", String(maxFileBytes + 1), readPath]
+    readProc.running = true
+  }
+
+  // True only when the path is provably absent (stat reported ENOENT). Any
+  // other lookup or parsing failure is ambiguous, so callers must not
+  // overwrite a backup that may still exist.
+  function statAbsent() {
+    return /No such file or directory/.test(_statError || statErr.text)
+  }
+
+  function handleStatMissing() {
     if (statStage === "backup-check") {
-      view.setText(root.pendingRaw)  // a missing backup is expected on first write
+      if (statAbsent()) {
+        backupFile.setText(root.pendingRaw)  // provably absent → safe to create
+      } else {
+        root.lastError = "cannot check backup " + readPath
+        console.warn("hearth-wallpaper-sync: " + root.lastError + "; skipped " + root.currentVault)
+        root.nextVault()
+      }
+      return
+    }
+    if (statStage === "backup-verify") {
+      root.lastError = "backup did not land for " + root.currentVault
+      console.warn("hearth-wallpaper-sync: " + root.lastError)
+      root.nextVault()
       return
     }
     if (statStage === "data-read") {
       root.nextVault()  // vault without Hearth → skip quietly
       return
     }
-    console.warn("hearth-wallpaper-sync: cannot read " + path)
+    console.warn("hearth-wallpaper-sync: cannot read " + readPath)
     if (statStage === "obsidian") root.finishSync()
     else root.nextVault()
   }
 
-  function handleStatReject(path, reason) {
-    console.warn("hearth-wallpaper-sync: " + path + " " + reason + "; skipped")
-    if (statStage === "backup-check") root.lastError = "backup " + reason + ": " + path
+  function handleStatReject(reason) {
+    console.warn("hearth-wallpaper-sync: " + readPath + " " + reason + "; skipped")
+    if (statStage === "backup-check") root.lastError = "backup " + reason + ": " + readPath
     if (statStage === "obsidian") root.finishSync()
     else root.nextVault()
+  }
+
+  function handleContent(content) {
+    if (statStage === "obsidian") processObsidian(content)
+    else if (statStage === "data-read") processDataRead(content)
+    else if (statStage === "data-recheck") processDataRecheck(content)
+    else if (statStage === "backup-check") processBackupCheck(content)
+    else if (statStage === "backup-verify") processBackupVerify(content)
   }
 
   // ------------------------------------------------------------ sync flow
@@ -216,7 +253,7 @@ Item {
     vaultKind = kind
     vaultUrl = fileUrl(wallpaper)
     pendingSynced = []
-    gateRead(obsidianFile, "obsidian")
+    gateRead(obsidianConfig, "obsidian")
   }
 
   function finishSync() {
@@ -234,26 +271,52 @@ Item {
     phase = "read"
     attempts = 0
     dataFile.path = currentVault + "/.obsidian/plugins/hearth/data.json"
-    gateRead(dataFile, "data-read")
+    gateRead(dataFile.path, "data-read")
   }
 
-  function onDataReadLoaded() {
-    var raw = dataFile.text()
-    if (!raw.trim()) {
+  function processObsidian(content) {
+    if (!content.trim()) {
+      console.warn("hearth-wallpaper-sync: no Obsidian config at " + obsidianConfig + "; nothing to sync")
+      finishSync()
+      return
+    }
+    var obsidian
+    try {
+      obsidian = JSON.parse(content)
+    } catch (error) {
+      console.warn("hearth-wallpaper-sync: cannot parse " + obsidianConfig + ": "
+        + (error && error.message ? error.message : error))
+      finishSync()
+      return
+    }
+    var vaults = vaultPaths(obsidian)
+    if (vaults.length === 0) {
+      console.warn("hearth-wallpaper-sync: no Obsidian vaults found")
+      finishSync()
+      return
+    }
+    lastVaults = vaults
+    vaultQueue = vaults
+    vaultIndex = 0
+    nextVault()
+  }
+
+  function processDataRead(content) {
+    if (!content.trim()) {
       nextVault()  // missing or empty → skip quietly
       return
     }
     var obj
     try {
-      obj = JSON.parse(raw)
+      obj = JSON.parse(content)
     } catch (error) {
-      console.warn("hearth-wallpaper-sync: cannot parse " + dataFile.path + ": "
+      console.warn("hearth-wallpaper-sync: cannot parse " + readPath + ": "
         + (error && error.message ? error.message : error))
       nextVault()
       return
     }
     if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
-      console.warn("hearth-wallpaper-sync: unexpected shape in " + dataFile.path)
+      console.warn("hearth-wallpaper-sync: unexpected shape in " + readPath)
       nextVault()
       return
     }
@@ -262,35 +325,34 @@ Item {
       nextVault()  // already in sync
       return
     }
-    pendingRaw = raw
+    pendingRaw = content
     pendingUpdated = updated
     ensureBackup()
   }
 
-  function onDataRecheckLoaded() {
-    var now = dataFile.text()
-    if (now === pendingRaw) {
+  function processDataRecheck(content) {
+    if (content === pendingRaw) {
       phase = "commit"
       dataFile.setText(JSON.stringify(pendingUpdated, null, 2) + "\n")
       return
     }
     if (attempts >= 3) {
-      console.warn("hearth-wallpaper-sync: " + dataFile.path + " kept changing; skipped")
+      console.warn("hearth-wallpaper-sync: " + readPath + " kept changing; skipped")
       nextVault()
       return
     }
     attempts++
     var obj
     try {
-      obj = JSON.parse(now)
+      obj = JSON.parse(content)
     } catch (error) {
-      console.warn("hearth-wallpaper-sync: cannot re-parse " + dataFile.path + ": "
+      console.warn("hearth-wallpaper-sync: cannot re-parse " + readPath + ": "
         + (error && error.message ? error.message : error))
       nextVault()
       return
     }
     if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
-      console.warn("hearth-wallpaper-sync: unexpected shape in " + dataFile.path)
+      console.warn("hearth-wallpaper-sync: unexpected shape in " + readPath)
       nextVault()
       return
     }
@@ -299,9 +361,30 @@ Item {
       nextVault()  // Hearth already wrote our target; nothing more to do
       return
     }
-    pendingRaw = now
+    pendingRaw = content
     pendingUpdated = updated
-    gateRead(dataFile, "data-recheck")
+    gateRead(dataFile.path, "data-recheck")
+  }
+
+  function processBackupCheck(content) {
+    if (content.trim()) {
+      backedUp[backupFile.path] = true
+      continueAfterBackup()
+    } else {
+      backupFile.setText(root.pendingRaw)
+    }
+  }
+
+  function processBackupVerify(content) {
+    if (content.trim()) {
+      backedUp[backupFile.path] = true
+      console.log("hearth-wallpaper-sync: backed up " + root.currentVault + " -> " + backupFile.path)
+      continueAfterBackup()
+    } else {
+      root.lastError = "backup did not land for " + root.currentVault
+      console.warn("hearth-wallpaper-sync: " + root.lastError)
+      nextVault()
+    }
   }
 
   function ensureBackup() {
@@ -317,12 +400,12 @@ Item {
       return
     }
     backupFile.path = path
-    gateRead(backupFile, "backup-check")
+    gateRead(path, "backup-check")
   }
 
   function continueAfterBackup() {
     phase = "recheck"
-    gateRead(dataFile, "data-recheck")
+    gateRead(dataFile.path, "data-recheck")
   }
 
   // Mutate the parsed object in place; return it only when something changed.
@@ -421,9 +504,10 @@ Item {
     }
   }
 
-  // Metadata check that gates every FileView read: `stat` reads only the
-  // inode (never the contents), so oversized or non-regular files are rejected
-  // before FileView would load them into memory.
+  // Metadata gate for every read. `stat` reads only the inode (never the
+  // contents). LC_ALL=C keeps the stderr message (used to detect "absent")
+  // locale-independent; %f prints the mode in hex, which is already
+  // locale-independent.
   Process {
     id: statProc
     stdout: StdioCollector {
@@ -431,86 +515,71 @@ Item {
       waitForEnd: true
       onStreamFinished: root._statOutput = text
     }
+    stderr: StdioCollector {
+      id: statErr
+      waitForEnd: true
+      onStreamFinished: root._statError = text
+    }
     onExited: function(exitCode) {
-      var view = root.statView
-      var path = view ? String(view.path) : ""
       var out = String(statOut.text || root._statOutput || "").trim()
-      // %f prints the mode in hex, which unlike %F is not translated, so the
-      // check is locale-independent. S_IFMT & S_IFREG selects regular files.
+      // S_IFMT & S_IFREG selects regular files.
       var m = /^([0-9]+) ([0-9a-fA-F]+)$/.exec(out)
       if (exitCode !== 0 || !m) {
-        root.handleStatMissing(view, path)
+        root.handleStatMissing()
         return
       }
       var size = parseInt(m[1], 10)
       var mode = parseInt(m[2], 16)
       if ((mode & 0xF000) !== 0x8000) {
-        root.handleStatReject(path, "is not a regular file")
+        root.handleStatReject("is not a regular file")
         return
       }
       if (size > root.maxFileBytes) {
-        root.handleStatReject(path, "is too large (" + size + " bytes)")
+        root.handleStatReject("is too large (" + size + " bytes)")
         return
       }
-      root.startRead(view)
+      root.startBoundedRead()
+    }
+  }
+
+  // The bounded content read: `head -c` reads at most maxFileBytes+1 bytes, so
+  // the byte limit is enforced on the read itself, not just by the stat check.
+  Process {
+    id: readProc
+    stdout: StdioCollector {
+      id: readOut
+      waitForEnd: true
+      onStreamFinished: {
+        root._readOutput = text
+        root._readBytes = data && data.byteLength ? data.byteLength : 0
+      }
+    }
+    onExited: function(exitCode) {
+      var content = String(readOut.text || root._readOutput || "")
+      var bytes = readOut.data && readOut.data.byteLength ? readOut.data.byteLength : root._readBytes
+      if (exitCode !== 0) {
+        root.handleStatMissing()
+        return
+      }
+      // head -c returns maxFileBytes+1 bytes only when the file is larger; a
+      // file that grew after stat is rejected here rather than loaded fully.
+      if (bytes > root.maxFileBytes) {
+        root.handleStatReject("is too large")
+        return
+      }
+      root.handleContent(content)
     }
   }
 
   // ------------------------------------------------------------- file views
 
-  FileView {
-    id: obsidianFile
-    path: root.obsidianConfig
-    preload: false
-    printErrors: false
-    onLoaded: {
-      var rawConfig = obsidianFile.text()
-      if (!rawConfig.trim()) {
-        console.warn("hearth-wallpaper-sync: no Obsidian config at " + root.obsidianConfig + "; nothing to sync")
-        root.finishSync()
-        return
-      }
-      var obsidian
-      try {
-        obsidian = JSON.parse(rawConfig)
-      } catch (error) {
-        console.warn("hearth-wallpaper-sync: cannot parse " + root.obsidianConfig + ": "
-          + (error && error.message ? error.message : error))
-        root.finishSync()
-        return
-      }
-      var vaults = root.vaultPaths(obsidian)
-      if (vaults.length === 0) {
-        console.warn("hearth-wallpaper-sync: no Obsidian vaults found")
-        root.finishSync()
-        return
-      }
-      root.lastVaults = vaults
-      root.vaultQueue = vaults
-      root.vaultIndex = 0
-      root.nextVault()
-    }
-    onLoadFailed: function(error) {
-      console.warn("hearth-wallpaper-sync: cannot read " + root.obsidianConfig)
-      root.finishSync()
-    }
-  }
-
+  // Write-only: the reads above go through the bounded head -c read, so these
+  // FileViews only ever write (atomically) and report save completion.
   FileView {
     id: dataFile
     preload: false
     atomicWrites: true
     printErrors: false
-    onLoaded: Qt.callLater(function() {
-      if (root.phase === "read") root.onDataReadLoaded()
-      else if (root.phase === "recheck") root.onDataRecheckLoaded()
-    })
-    onLoadFailed: function(error) {
-      if (root.phase === "recheck") {
-        console.warn("hearth-wallpaper-sync: " + dataFile.path + " changed or was removed before write; skipped")
-      }
-      Qt.callLater(function() { root.nextVault() })
-    }
     onSaved: Qt.callLater(function() {
       console.log("hearth-wallpaper-sync: synced " + root.currentVault + " -> " + root.vaultUrl + " (" + root.vaultKind + ")")
       if (root.pendingSynced.indexOf(root.currentVault) === -1) root.pendingSynced.push(root.currentVault)
@@ -527,42 +596,9 @@ Item {
     preload: false
     atomicWrites: true
     printErrors: false
-    onLoaded: Qt.callLater(function() {
-      if (root.phase === "backup-verify") {
-        // Re-read after saved to confirm the atomic write actually landed:
-        // Quickshell fires `saved` even when the commit failed (e.g. disk full).
-        if (backupFile.text().trim()) {
-          root.backedUp[backupFile.path] = true
-          console.log("hearth-wallpaper-sync: backed up " + root.currentVault + " -> " + backupFile.path)
-          root.continueAfterBackup()
-        } else {
-          root.lastError = "backup did not land for " + root.currentVault
-          console.warn("hearth-wallpaper-sync: " + root.lastError)
-          root.nextVault()
-        }
-        return
-      }
-      if (backupFile.text().trim()) {
-        root.backedUp[backupFile.path] = true
-        root.continueAfterBackup()
-      } else {
-        backupFile.setText(root.pendingRaw)
-      }
-    })
-    onLoadFailed: function(error) {
-      if (root.phase === "backup-verify") {
-        // The verification re-read found no file: the atomic write never landed.
-        root.lastError = "backup did not land for " + root.currentVault
-        console.warn("hearth-wallpaper-sync: " + root.lastError)
-        Qt.callLater(function() { root.nextVault() })
-        return
-      }
-      // Missing backup is expected on first write; a real error surfaces on save.
-      Qt.callLater(function() { backupFile.setText(root.pendingRaw) })
-    }
     onSaved: Qt.callLater(function() {
       root.phase = "backup-verify"
-      root.startRead(backupFile)
+      root.gateRead(backupFile.path, "backup-verify")
     })
     onSaveFailed: function(error) {
       root.lastError = "backup failed for " + root.currentVault
